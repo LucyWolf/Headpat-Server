@@ -144,6 +144,9 @@ def _resolve_fonts():
 # ── Config ────────────────────────────────────────────────────────────────────
 BAUD          = 115200   # für Headpat-DFU-Trigger via USB
 OSC_RX_PORT   = 9001
+# Ist 9001 belegt (z. B. von einem OSC-Verteiler wie VRCOSC oder der-Bierbaron),
+# leiten diese üblicherweise an 9002–9005 weiter – dort weiterprobieren.
+OSC_FALLBACK_PORTS = (9002, 9003, 9004, 9005)
 OSC_HOST      = "127.0.0.1"
 VRC_TIMEOUT   = 5.0
 BAT_INTERVAL  = 30.0
@@ -151,7 +154,7 @@ BAT_INTERVAL  = 30.0
 # so that e.g. "Upright", "GestureLeft" do NOT trigger the motor.
 _MOTOR_RE = re.compile(r'headpat|patstrap|\bleft\b|\bright\b')
 
-SERVER_VERSION  = "v3.9.28"
+SERVER_VERSION  = "v3.9.29"
 
 # ── BLE Direct ───────────────────────────────────────────────────────────────
 def _ble_adapter_hint(exc=None):
@@ -2603,14 +2606,34 @@ class App(tk.Tk):
         if not OSC_OK:
             self._log("python-osc nicht installiert — OSC deaktiviert", "err")
             return
-        self._log(f"OSC lauscht auf {OSC_HOST}:{OSC_RX_PORT}", "info")
         threading.Thread(target=self._osc_loop, daemon=True).start()
 
     def _osc_loop(self):
+        d = dispatcher.Dispatcher()
+        d.set_default_handler(self._osc_recv)
+        # "osc_port" in der Config erzwingt einen Port, sonst 9001 und bei Belegung weiter
+        forced = self._cfg.get("osc_port")
+        ports = [int(forced)] if forced else [OSC_RX_PORT, *OSC_FALLBACK_PORTS]
+        server = None
+        for port in ports:
+            try:
+                server = osc_server.ThreadingOSCUDPServer((OSC_HOST, port), d)
+                break
+            except OSError as e:
+                self._log(f"OSC: Port {port} belegt ({e.strerror or e})", "warn")
+            except Exception as e:
+                self._log(f"OSC-Fehler: {e}", "err")
+                return
+        if server is None:
+            self._log(f"OSC: kein freier Port ({', '.join(map(str, ports))}) — kein VRChat-Empfang", "err")
+            return
+        port = server.server_address[1]
+        self._log(f"OSC lauscht auf {OSC_HOST}:{port}", "info")
+        if port != OSC_RX_PORT:
+            self._log(f"OSC: VRChat sendet an {OSC_RX_PORT} — es kommt nur etwas an, "
+                      f"wenn das Programm auf {OSC_RX_PORT} an {port} weiterleitet", "warn")
         try:
-            d = dispatcher.Dispatcher()
-            d.set_default_handler(self._osc_recv)
-            osc_server.ThreadingOSCUDPServer((OSC_HOST, OSC_RX_PORT), d).serve_forever()
+            server.serve_forever()
         except Exception as e:
             self._log(f"OSC-Fehler: {e}", "err")
 
